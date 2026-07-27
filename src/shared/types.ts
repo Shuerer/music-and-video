@@ -26,13 +26,15 @@ export interface VideoAsset {
   posterPath: string;
 }
 
-export type ScoreExportPosition = "top" | "bottom" | "inside";
 export type CanvasMode = "blur" | "solid";
+export type CanvasColorStyle = "solid" | "grid";
 
 export interface ExportSettings {
-  scorePosition: ScoreExportPosition;
   canvasMode: CanvasMode;
   canvasColor: string;
+  canvasColorStyle: CanvasColorStyle;
+  exportDirectory: string;
+  exportWidth: number;
 }
 
 export interface SyncProject {
@@ -47,4 +49,10 @@ export interface ActiveMeasureWindow {
   measure: Measure;
   startTime: number;
   endTime: number | null;
+}
+
+export interface DraftSummary {
+  name: string;
+  fileName: string;
+  updatedAt: string;
 }

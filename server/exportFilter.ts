@@ -1,52 +1,118 @@
-import type { Measure, ScorePage, ExportSettings } from "../src/shared/types";
+import type { ExportSettings, Measure, ScorePage } from "../src/shared/types";
+import { GRID_STRIPE_ALPHA, gridPatternMetricsFromWidth } from "../src/shared/curtainPattern";
+import { ACTIVE_MEASURE_EXPORT_FILL, ACTIVE_MEASURE_EXPORT_STROKE } from "../src/shared/highlightStyle";
 
 export interface ExportFilterResult {
   filter: string;
   scoreInputCount: number;
 }
 
-function drawBoxFilters(
-  measures: Measure[],
-  pages: ScorePage[],
-  pageScale: number
-): string {
-  const timed = [...measures]
-    .filter((measure) => typeof measure.startTime === "number")
-    .sort((a, b) => (a.startTime ?? 0) - (b.startTime ?? 0));
-
-  const pageLayout = new Map<number, { scale: number; yOffset: number }>();
-  let currentYOffset = 0;
-  for (const page of pages) {
-    const scale = pageScale / Math.max(1, page.width);
-    pageLayout.set(page.id, { scale, yOffset: currentYOffset });
-    currentYOffset += Math.round(page.height * scale);
-  }
-
-  return timed
-    .map((measure, index) => {
-      const layout = pageLayout.get(measure.page);
-      if (!layout) return "";
-      const [x1, y1, x2, y2] = measure.bbox.map((value) => Math.round(value * layout.scale));
-      const start = measure.startTime ?? 0;
-      const end = timed[index + 1]?.startTime ?? 999999;
-      const w = Math.max(2, x2 - x1);
-      const h = Math.max(2, y2 - y1);
-      const y = y1 + layout.yOffset;
-      const enable = `between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})`;
-      return [
-        `drawbox=x=${x1}:y=${y}:w=${w}:h=${h}:color=0xfff4b81f:t=fill:enable='${enable}'`,
-        `drawbox=x=${x1}:y=${y}:w=${w}:h=${h}:color=0xfff4b844:t=3:enable='${enable}'`
-      ].join(",");
-    })
-    .filter(Boolean)
-    .join(",");
+function enableExpr(start: number, end: number): string {
+  return `between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})`;
 }
 
-function canvasFilter(settings: ExportSettings): string {
-  if (settings.canvasMode === "solid") {
-    return `color=c=${settings.canvasColor.replace("#", "0x")}:s=1280x720:r=30[canvas]`;
+function timedMeasures(measures: Measure[]) {
+  return measures
+    .filter((measure) => typeof measure.startTime === "number")
+    .sort((a, b) => (a.startTime ?? 0) - (b.startTime ?? 0));
+}
+
+function pageEnable(pageId: number, measures: Measure[]): string {
+  const timed = timedMeasures(measures);
+  return timed
+    .map((measure, index) => {
+      if (measure.page !== pageId) return "";
+      const start = measure.startTime ?? 0;
+      const end = timed[index + 1]?.startTime ?? 999999;
+      return enableExpr(start, end);
+    })
+    .filter(Boolean)
+    .join("+");
+}
+
+function drawBoxFilters(page: ScorePage, measures: Measure[], scale: number): string {
+  const timed = timedMeasures(measures);
+  return timed
+    .filter((measure) => measure.page === page.id)
+    .map((measure, indexOnPage) => {
+      const globalIndex = timed.findIndex((item) => item.id === measure.id);
+      const [x1, y1, x2, y2] = measure.bbox.map((value) => Math.round(value * scale));
+      const start = measure.startTime ?? 0;
+      const end = timed[globalIndex + 1]?.startTime ?? 999999;
+      const w = Math.max(2, x2 - x1);
+      const h = Math.max(2, y2 - y1);
+      const enable = enableExpr(start, end);
+      const prefix = indexOnPage === 0 ? "" : ",";
+      return [
+        `${prefix}drawbox=x=${x1}:y=${y1}:w=${w}:h=${h}:color=${ACTIVE_MEASURE_EXPORT_FILL}:t=fill:enable='${enable}'`,
+        `drawbox=x=${x1}:y=${y1}:w=${w}:h=${h}:color=${ACTIVE_MEASURE_EXPORT_STROKE}:t=2:enable='${enable}'`
+      ].join(",");
+    })
+    .join("");
+}
+
+function contentWidth(pages: ScorePage[]): number {
+  return Math.max(...pages.map((page) => page.width));
+}
+
+function scaledPageHeight(page: ScorePage, width: number): number {
+  return Math.round((page.height * width) / page.width);
+}
+
+function scoreHeight(pages: ScorePage[], width: number): number {
+  return Math.max(...pages.map((page) => scaledPageHeight(page, width)));
+}
+
+function ginghamGridFilter(width: number, height: number, color: string): string {
+  const { cell, stripe } = gridPatternMetricsFromWidth(width, 48);
+  const alpha = Math.round(255 * GRID_STRIPE_ALPHA);
+  const ffmpegColor = color.replace("#", "0x");
+
+  return [
+    `color=c=white:s=${width}x${height}:r=30,format=rgba[gridbase]`,
+    `color=c=${ffmpegColor}:s=${width}x${height}:r=30,format=rgba,geq=a='if(lt(mod(X\\,${cell})\\,${stripe})\\,${alpha}\\,0)'[gridv]`,
+    `[gridbase][gridv]overlay[gridx]`,
+    `color=c=${ffmpegColor}:s=${width}x${height}:r=30,format=rgba,geq=a='if(lt(mod(Y\\,${cell})\\,${stripe})\\,${alpha}\\,0)'[gridh]`,
+    `[gridx][gridh]overlay`
+  ].join(";");
+}
+
+function curtainFilter(settings: ExportSettings, width: number, height: number): string {
+  if (settings.canvasMode === "blur") {
+    return `[0:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},gblur=sigma=32,eq=brightness=-0.05:saturation=0.65,format=rgba[curtain0]`;
   }
-  return "[0:v]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,gblur=sigma=28,eq=brightness=-0.05:saturation=0.75[canvas]";
+
+  const color = settings.canvasColor.replace("#", "0x");
+  if (settings.canvasColorStyle === "grid") {
+    return `${ginghamGridFilter(width, height, settings.canvasColor)}[curtain0]`;
+  }
+  return `color=c=${color}:s=${width}x${height}:r=30,format=rgba[curtain0]`;
+}
+
+function buildScorePages(pages: ScorePage[], measures: Measure[], width: number, height: number): string[] {
+  const filters = [curtainFilterPlaceholder(width, height)];
+
+  pages.forEach((page, index) => {
+    const inputIndex = index + 1;
+    const pageHeight = scaledPageHeight(page, width);
+    const scale = width / page.width;
+    const boxes = drawBoxFilters(page, measures, scale);
+    const pageLabel = `page${index}`;
+    const nextScore = `score${index + 1}`;
+    const enable = pageEnable(page.id, measures);
+    const y = Math.round((height - pageHeight) / 2);
+
+    filters.push(
+      `[${inputIndex}:v]scale=${width}:${pageHeight},format=rgba${boxes ? `,${boxes}` : ""}[${pageLabel}]`
+    );
+    filters.push(`[score${index}][${pageLabel}]overlay=0:${y}:enable='${enable || "0"}'[${nextScore}]`);
+  });
+
+  return filters;
+}
+
+function curtainFilterPlaceholder(width: number, height: number): string {
+  return `color=c=white@0.0:s=${width}x${height}:r=30,format=rgba[score0]`;
 }
 
 export function buildExportFilter(
@@ -54,48 +120,18 @@ export function buildExportFilter(
   measures: Measure[],
   settings: ExportSettings
 ): ExportFilterResult {
-  const pageScale = 960;
-  const pageFilters = pages.map((_page, index) => {
-    const inputIndex = index + 1;
-    return `[${inputIndex}:v]scale=${pageScale}:-2,format=rgba[p${index}]`;
-  });
-  const stackInput = pages.map((_page, index) => `[p${index}]`).join("");
-  const stackFilter =
-    pages.length === 1
-      ? "[p0]null[scorebase]"
-      : `${stackInput}vstack=inputs=${pages.length}[scorebase]`;
-  const drawBoxes = drawBoxFilters(measures, pages, pageScale);
-  const scoreFilter = `[scorebase]${drawBoxes ? `${drawBoxes},` : ""}scale=-2:720,format=rgba[score]`;
-  const videoFilter = "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,format=rgba[video]";
-
-  if (settings.scorePosition === "inside") {
-    const filter = [
-      canvasFilter(settings),
-      videoFilter,
-      ...pageFilters,
-      stackFilter,
-      scoreFilter,
-      "[canvas][video]overlay=(W-w)/2:(H-h)/2[base]",
-      "[score]scale=iw*0.42:-2[scoreSmall]",
-      "[base][scoreSmall]overlay=W-w-32:H-h-32[outv]"
-    ].join(";");
-    return { filter, scoreInputCount: pages.length };
-  }
-
-  const stack =
-    settings.scorePosition === "top"
-      ? "[score][video]vstack=inputs=2[stacked]"
-      : "[video][score]vstack=inputs=2[stacked]";
+  const width = settings.exportWidth || contentWidth(pages);
+  const height = scoreHeight(pages, width);
+  const videoFit = `[0:v]scale=${width}:-2,format=rgba[video]`;
+  const scoreFilters = buildScorePages(pages, measures, width, height);
+  const lastScore = `score${pages.length}`;
 
   const filter = [
-    canvasFilter(settings),
-    videoFilter,
-    ...pageFilters,
-    stackFilter,
-    scoreFilter,
-    stack,
-    "[stacked]scale=1280:720:force_original_aspect_ratio=decrease,format=rgba[stackFit]",
-    "[canvas][stackFit]overlay=(W-w)/2:(H-h)/2[outv]"
+    curtainFilter(settings, width, height),
+    videoFit,
+    ...scoreFilters,
+    `[curtain0][${lastScore}]overlay=0:0[score]`,
+    `[score][video]vstack=inputs=2[outv]`
   ].join(";");
 
   return { filter, scoreInputCount: pages.length };
